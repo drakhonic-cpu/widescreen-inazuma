@@ -8,7 +8,7 @@ index 5490474..3be2ebe 100644
  
 +    /** Last width sent to the core, used to map touches on the wide screen */
 +    @Volatile
-+    var widescreenViewWidth = 256
++    var wideTouchWidth = 256
 +
      external fun takeScreenshot(): IntArray?
  
@@ -89,7 +89,7 @@ index c670843..3571f4a 100644
          if (result.viewWidth != appliedWidescreenViewWidth) {
              appliedWidescreenViewWidth = result.viewWidth
              MelonEmulator.setWidescreenViewWidth(result.viewWidth)
-+            MelonEmulator.widescreenViewWidth = result.viewWidth
++            MelonEmulator.wideTouchWidth = result.viewWidth
          }
          return result.layout
      }
@@ -102,7 +102,7 @@ index d47bd43..7e0f0af 100644
          averageTouchY /= event.pointerCount
  
 +        // The DS touch area is the centre 256 pixels of the wide picture
-+        val wide = MelonEmulator.widescreenViewWidth
++        val wide = MelonEmulator.wideTouchWidth
 +        val wing = (wide - 256) / 2f
 +
          val rect = viewRectProvider?.invoke()
