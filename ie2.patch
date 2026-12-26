@@ -1,0 +1,172 @@
+diff --git a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt b/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
+index 5490474..3be2ebe 100644
+--- a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
++++ b/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
+@@ -311,6 +311,10 @@ object MelonEmulator {
+      */
+     external fun setWidescreenViewWidth(width: Int)
+ 
++    /** Last width sent to the core, used to map touches on the wide screen */
++    @Volatile
++    var widescreenViewWidth = 256
++
+     external fun takeScreenshot(): IntArray?
+ 
+     external fun setFastForwardEnabled(enabled: Boolean)
+diff --git a/app/src/main/java/me/magnum/melonds/impl/layout/WidescreenLayoutCalculator.kt b/app/src/main/java/me/magnum/melonds/impl/layout/WidescreenLayoutCalculator.kt
+index a804d92..8fbc9a3 100644
+--- a/app/src/main/java/me/magnum/melonds/impl/layout/WidescreenLayoutCalculator.kt
++++ b/app/src/main/java/me/magnum/melonds/impl/layout/WidescreenLayoutCalculator.kt
+@@ -53,7 +53,7 @@ object WidescreenLayoutCalculator {
+         val variant = input.variant
+         val secondaryDisplay = variant.displays.secondaryScreenDisplay
+         return if (secondaryDisplay == null) {
+-            calculateSingleDisplay(input) ?: unchanged
++            unchanged // IE2 build: dual screen devices only
+         } else {
+             calculateDualDisplay(input, secondaryDisplay.width, secondaryDisplay.height) ?: unchanged
+         }
+@@ -185,7 +185,7 @@ object WidescreenLayoutCalculator {
+ 
+     private fun calculateDualDisplay(input: Input, secondaryWidth: Int, secondaryHeight: Int): Result? {
+         // Whichever view shows the DS top screen gets widened. Swapping flips which component that is.
+-        val wideComponent = if (input.screensSwapped) LayoutComponent.BOTTOM_SCREEN else LayoutComponent.TOP_SCREEN
++        val wideComponent = if (input.screensSwapped) LayoutComponent.TOP_SCREEN else LayoutComponent.BOTTOM_SCREEN
+ 
+         val mainLayout = input.layout.mainScreenLayout
+         val secondaryLayout = input.layout.secondaryScreenLayout
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/DSRenderer.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/DSRenderer.kt
+index aeafe9c..481a46c 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/DSRenderer.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/DSRenderer.kt
+@@ -173,26 +173,25 @@ class DSRenderer(private val context: Context) : EmulatorRenderer {
+         // The texture will have 2 empty lines between the screens. Take that into account when computing UVs
+         val lineRelativeSize = 1f / (SCREEN_HEIGHT * 2 + 2).toFloat()
+ 
++        // IE2 build: the DS top screen is the 256 pixels wide one, centered in the frame
++        val topLeft = (1f - SCREEN_WIDTH.toFloat() / frameViewWidth) / 2f
++        val topRight = 1f - topLeft
+         val topUvs = floatArrayOf(
+-            0f, 0.5f - lineRelativeSize,
+-            0f, 0f,
+-            1f, 0f,
+-            0f, 0.5f - lineRelativeSize,
+-            1f, 0f,
+-            1f, 0.5f - lineRelativeSize,
++            topLeft, 0.5f - lineRelativeSize,
++            topLeft, 0f,
++            topRight, 0f,
++            topLeft, 0.5f - lineRelativeSize,
++            topRight, 0f,
++            topRight, 0.5f - lineRelativeSize,
+         )
+ 
+-        // Wide frames only have extra content on the top screen. The bottom screen is still 256 pixels wide,
+-        // centered in the frame, so crop to that
+-        val bottomLeft = (1f - SCREEN_WIDTH.toFloat() / frameViewWidth) / 2f
+-        val bottomRight = 1f - bottomLeft
+         val bottomUvs = floatArrayOf(
+-            bottomLeft, 1f,
+-            bottomLeft, 0.5f + lineRelativeSize,
+-            bottomRight, 0.5f + lineRelativeSize,
+-            bottomLeft, 1f,
+-            bottomRight, 0.5f + lineRelativeSize,
+-            bottomRight, 1f,
++            0f, 1f,
++            0f, 0.5f + lineRelativeSize,
++            1f, 0.5f + lineRelativeSize,
++            0f, 1f,
++            1f, 0.5f + lineRelativeSize,
++            1f, 1f,
+         )
+ 
+         data class ScreenDrawTarget(
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
+index c670843..3571f4a 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
+@@ -2665,6 +2665,7 @@ class EmulatorViewModel @Inject constructor(
+         if (result.viewWidth != appliedWidescreenViewWidth) {
+             appliedWidescreenViewWidth = result.viewWidth
+             MelonEmulator.setWidescreenViewWidth(result.viewWidth)
++            MelonEmulator.widescreenViewWidth = result.viewWidth
+         }
+         return result.layout
+     }
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
+index d47bd43..7e0f0af 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
+@@ -57,14 +57,18 @@ class TouchscreenInputHandler(
+         averageTouchX /= event.pointerCount
+         averageTouchY /= event.pointerCount
+ 
++        // The DS touch area is the centre 256 pixels of the wide picture
++        val wide = MelonEmulator.widescreenViewWidth
++        val wing = (wide - 256) / 2f
++
+         val rect = viewRectProvider?.invoke()
+         if (rect == null || rect.width() <= 0f || rect.height() <= 0f) {
+-            touchPoint.x = (averageTouchX / viewWidth * 256).toInt().coerceIn(0, 255)
++            touchPoint.x = (averageTouchX / viewWidth * wide - wing).toInt().coerceIn(0, 255)
+             touchPoint.y = (averageTouchY / viewHeight * 192).toInt().coerceIn(0, 191)
+             return touchPoint
+         }
+ 
+-        val normalizedX = ((averageTouchX - rect.left) / rect.width() * 256f)
++        val normalizedX = ((averageTouchX - rect.left) / rect.width() * wide - wing)
+         val normalizedY = ((averageTouchY - rect.top) / rect.height() * 192f)
+ 
+         touchPoint.x = normalizedX.toInt().coerceIn(0, 255)
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt
+index f041d85..6a4e8da 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt
+@@ -269,6 +269,13 @@ class ExternalLayoutRender(
+ 
+         val textureId = presentFrameWrapper.textureId
+ 
++        // IE2 build: crop the DS top screen to its 256 pixels in a wide frame
++        val topLeft = (1f - 256f / presentFrameWrapper.viewWidth) / 2f
++        val topRight = 1f - topLeft
++        floatArrayOf(topLeft, topLeft, topRight, topLeft, topRight, topRight).forEachIndexed { i, u ->
++            uvTop.put(i * 2, u)
++        }
++
+         GLES30.glViewport(0, 0, viewWidth, viewHeight)
+         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+ 
+diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
+index 80bf55b..de1e11a 100644
+--- a/melonDS-android-lib/src/GPU_OpenGL.cpp
++++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
+@@ -275,11 +275,11 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+     glUniform1ui(CompScaleLoc, Scale);
+ 
+     // Same rule as desktop WideMelon: only widen frames where engine A shows
+-    // 3D on BG0 on the top screen. Everything else gets black wings.
++    // 3D on BG0 on the bottom screen. Everything else gets black wings.
+     const GPU2D::Unit& unitA = gpu.GPU2D_A;
+     const bool engineAOnTop = (gpu.SwapSelladoBuffer[backbuf] & 1u) != 0;
+     const bool wideScene = ViewWidth != 256
+-        && engineAOnTop
++        && !engineAOnTop // IE2: the wide screen is the DS bottom (touch) screen
+         && unitA.Enabled
+         && (unitA.DispCnt & 0x10108) == 0x10108
+         && !(unitA.DispCnt & 0x80);
+diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
+index d37f582..e100461 100644
+--- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
++++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
+@@ -80,9 +80,9 @@ void main()
+         // Wings only exist for the 3D layer of the top screen. The 2D layers
+         // stay native, so the HUD keeps its original place in the middle.
+         ivec4 wing = ivec4(0);
+-        if (uWideScene != 0 && fTexcoord.y < 192.0)
++        if (uWideScene != 0 && fTexcoord.y >= 192.0)
+         {
+-            wing = Fetch3D(fTexcoord.x, fTexcoord.y);
++            wing = Fetch3D(fTexcoord.x, mod(fTexcoord.y, 192.0));
+             if (uWideBrightness.x == 2)
+                 wing += (((0x3F - wing) * uWideBrightness.y) + 0x8) >> 4;
+             else if (uWideBrightness.x == 3)
