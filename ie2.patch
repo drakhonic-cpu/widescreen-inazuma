@@ -155,10 +155,10 @@ index 80bf55b..de1e11a 100644
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..e100461 100644
+index d37f582..268b4ac 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-@@ -80,9 +80,9 @@ void main()
+@@ -80,13 +80,56 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -166,7 +166,58 @@ index d37f582..e100461 100644
 +        if (uWideScene != 0 && fTexcoord.y >= 192.0)
          {
 -            wing = Fetch3D(fTexcoord.x, fTexcoord.y);
-+            wing = Fetch3D(fTexcoord.x, mod(fTexcoord.y, 192.0));
-             if (uWideBrightness.x == 2)
-                 wing += (((0x3F - wing) * uWideBrightness.y) + 0x8) >> 4;
-             else if (uWideBrightness.x == 3)
+-            if (uWideBrightness.x == 2)
+-                wing += (((0x3F - wing) * uWideBrightness.y) + 0x8) >> 4;
+-            else if (uWideBrightness.x == 3)
+-                wing -= ((wing * uWideBrightness.y) + 0x7) >> 4;
++            // IE2: compose the wing like a native pixel, borrowing the 2D data
++            // of the picture's edge on the same line.
++            int y = int(fTexcoord.y);
++            int edge = fTexcoord.x < 0.0 ? 0 : 255;
++            ivec4 val3 = ivec4(texelFetch(ScreenTex, ivec2(512 + edge, y), 0));
++            ivec4 other = ivec4(texelFetch(ScreenTex, ivec2(512 + 255 - edge, y), 0));
++            int compmode = val3.a & 0xF;
++            int othermode = other.a & 0xF;
++            // a see-through layer over the 3D (menu dimming) covers both wings
++            if (othermode == 1 && compmode != 1)
++            {
++                edge = 255 - edge;
++                val3 = other;
++                compmode = 1;
++            }
++            ivec4 val1 = ivec4(texelFetch(ScreenTex, ivec2(edge, y), 0));
++            ivec4 val2 = ivec4(texelFetch(ScreenTex, ivec2(256 + edge, y), 0));
++            ivec4 mode = ivec4(texelFetch(ScreenTex, ivec2(256*3, y), 0));
++            float xpos = fTexcoord.x + float(mode.a - ((mode.b & 0x80) * 2));
++            ivec4 pix = Fetch3D(xpos, mod(fTexcoord.y, 192.0));
++            wing = pix;
++
++            if ((mode.b & 0x3) == 1)
++            {
++                if (compmode == 4)
++                {
++                    int eva = (pix.a & 0x1F) + 1;
++                    wing = pix.a > 0 ? min(((pix * eva) + (val1 * (32 - eva)) + 0x10) >> 5, ivec4(0x3F)) : val2;
++                }
++                else if (compmode == 1)
++                {
++                    wing = pix.a > 0 ? min(((val1 * val3.g) + (pix * val3.b) + 0x8) >> 4, ivec4(0x3F)) : val2;
++                }
++                else if (compmode <= 3)
++                {
++                    if (pix.a <= 0)
++                        wing = val2;
++                    else if (compmode == 2)
++                        wing += (((0x3F - wing) * val3.g) + 0x8) >> 4;
++                    else if (compmode == 3)
++                        wing -= ((wing * val3.g) + 0x7) >> 4;
++                }
++                else if (othermode > 4)
++                {
++                    // 2D covers both edges (banner, full screen effect): stretch it out
++                    wing = val1;
++                }
++            }
+         }
+ 
+         // master brightness still applies, so screen fades cover the wings too
