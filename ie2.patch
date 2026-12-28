@@ -1,3 +1,25 @@
+diff --git a/app/src/main/cpp/MelonInstance.cpp b/app/src/main/cpp/MelonInstance.cpp
+index 175ef2a..7973d03 100644
+--- a/app/src/main/cpp/MelonInstance.cpp
++++ b/app/src/main/cpp/MelonInstance.cpp
+@@ -3972,7 +3972,16 @@ void MelonInstance::touchScreen(u16 x, u16 y)
+ {
+     abortExactLiveGuide(
+         static_cast<std::uint32_t>(ExactLiveGuide::AbortReason::ExternalTouch));
+-    nds->TouchScreen(x, y);
++    // x may fall in the widescreen wings (negative wraps in the u16)
++    int touchX = static_cast<s16>(x);
++    // the flag only updates on 3D frames, so also require the 3D layer to be shown
++    if (nds->GPU.GPU3D.IsWideMenuOpen() && (nds->GPU.GPU2D_A.DispCnt & 0x108) == 0x108)
++    {
++        const int wing = (nds->GPU.GPU3D.GetViewWidth() - 256) / 2;
++        const int wideX = touchX + wing;
++        touchX = wideX < 160 ? wideX : wideX - 2 * wing;
++    }
++    nds->TouchScreen(static_cast<u16>(std::clamp(touchX, 0, 255)), y);
+ }
+ 
+ void MelonInstance::releaseScreen()
 diff --git a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt b/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
 index 5490474..3be2ebe 100644
 --- a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
@@ -94,21 +116,22 @@ index c670843..3571f4a 100644
          return result.layout
      }
 diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
-index d47bd43..7e0f0af 100644
+index d47bd43..3dc8a08 100644
 --- a/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
 +++ b/app/src/main/java/me/magnum/melonds/ui/emulator/input/TouchscreenInputHandler.kt
-@@ -57,14 +57,18 @@ class TouchscreenInputHandler(
+@@ -57,17 +57,22 @@ class TouchscreenInputHandler(
          averageTouchX /= event.pointerCount
          averageTouchY /= event.pointerCount
  
-+        // The DS touch area is the centre 256 pixels of the wide picture
++        // The DS touch area is the centre 256 pixels of the wide picture.
++        // x is left unclamped: the core remaps it when the menu is spread out.
 +        val wide = MelonEmulator.wideTouchWidth
 +        val wing = (wide - 256) / 2f
 +
          val rect = viewRectProvider?.invoke()
          if (rect == null || rect.width() <= 0f || rect.height() <= 0f) {
 -            touchPoint.x = (averageTouchX / viewWidth * 256).toInt().coerceIn(0, 255)
-+            touchPoint.x = (averageTouchX / viewWidth * wide - wing).toInt().coerceIn(0, 255)
++            touchPoint.x = (averageTouchX / viewWidth * wide - wing).toInt()
              touchPoint.y = (averageTouchY / viewHeight * 192).toInt().coerceIn(0, 191)
              return touchPoint
          }
@@ -117,7 +140,11 @@ index d47bd43..7e0f0af 100644
 +        val normalizedX = ((averageTouchX - rect.left) / rect.width() * wide - wing)
          val normalizedY = ((averageTouchY - rect.top) / rect.height() * 192f)
  
-         touchPoint.x = normalizedX.toInt().coerceIn(0, 255)
+-        touchPoint.x = normalizedX.toInt().coerceIn(0, 255)
++        touchPoint.x = normalizedX.toInt()
+         touchPoint.y = normalizedY.toInt().coerceIn(0, 191)
+         return touchPoint
+     }
 diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt
 index f041d85..6a4e8da 100644
 --- a/app/src/main/java/me/magnum/melonds/ui/emulator/render/ExternalLayoutRender.kt
@@ -136,6 +163,142 @@ index f041d85..6a4e8da 100644
          GLES30.glViewport(0, 0, viewWidth, viewHeight)
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
+diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
+index 302ec8b..43e8386 100644
+--- a/melonDS-android-lib/src/GPU3D.cpp
++++ b/melonDS-android-lib/src/GPU3D.cpp
+@@ -955,8 +955,81 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+            a->Position[3] == b->Position[3];
+ }
+ 
++// The game draws its interface as flat (constant W) quads laid out for 4:3.
++// Runs before culling/clipping, on the vertices of the polygon being submitted.
++void GPU3D::ApplyWideLayout() noexcept
++{
++    const int count = (PolygonMode & 0x1) ? 4 : 3;
++    Vertex* v = TempVertexBuffer;
++    const s64 w = v[0].Position[3];
++    if (w <= 0) return;
++
++    s32 minx = v[0].Position[0], maxx = minx;
++    s32 miny = v[0].Position[1], maxy = miny;
++    for (int i = 1; i < count; i++)
++    {
++        if (v[i].Position[3] != w) return; // perspective geometry: leave it alone
++        minx = std::min(minx, v[i].Position[0]); maxx = std::max(maxx, v[i].Position[0]);
++        miny = std::min(miny, v[i].Position[1]); maxy = std::max(maxy, v[i].Position[1]);
++    }
++
++    const s32 edge = WideMelon::ProjectX((s32)w, ViewWidth); // original screen edge
++    const s64 width = ((s64)(maxx - minx) * ViewWidth * 128) / ((s64)WideMelon::NativeWidth * w);
++    const s64 height = ((s64)(maxy - miny) * 96) / w;
++
++    bool reaches = false; // touches or crosses the edge of the 4:3 screen
++    for (int i = 0; i < count; i++)
++        reaches |= std::abs(v[i].Position[0]) >= edge - 16;
++
++    const bool large = reaches && width >= 100 && height >= 90;
++    if (large)
++    {
++        const bool black = !(v[0].Color[0] >> 15) && !(v[0].Color[1] >> 15) && !(v[0].Color[2] >> 15);
++        if (width >= 250 && height >= 188 && black
++            && ((CurPolygonAttr >> 16) & 0x1F) == 16 && ((TexParam >> 26) & 0x7) == 0)
++            WideDimSeen = true;
++        else if (width >= 150 && height >= 150)
++            WideArtSeen = true;
++    }
++
++    // Screen dimming and transition art: undo the squeeze so they fill the wide
++    // picture. Art is often cut into many small pieces, so once a full screen
++    // animation is running every flat polygon is stretched together.
++    if (large || WideStretchFlat)
++    {
++        for (int i = 0; i < count; i++)
++            v[i].Position[0] = (s32)(((s64)v[i].Position[0] * ViewWidth) / WideMelon::NativeWidth);
++    }
++    else if (IsWideMenuOpen())
++    {
++        // menu open: the left column goes left, the boxes on the right go right
++        const s64 centre = (((s64)(minx + maxx) / 2) * ViewWidth * 128) / ((s64)WideMelon::NativeWidth * w) + 128;
++        const s32 shift = (s32)((w * (ViewWidth - WideMelon::NativeWidth)) / ViewWidth);
++        for (int i = 0; i < count; i++)
++            v[i].Position[0] += centre < 115 ? -shift : shift;
++    }
++}
++
+ void GPU3D::SubmitPolygon() noexcept
+ {
++    // strips reuse vertices, so put the originals back afterwards
++    struct RestoreX
++    {
++        Vertex* v;
++        s32 x[4];
++        explicit RestoreX(Vertex* buffer) : v(buffer)
++        {
++            for (int i = 0; i < 4; i++) x[i] = v[i].Position[0];
++        }
++        ~RestoreX()
++        {
++            for (int i = 0; i < 4; i++) v[i].Position[0] = x[i];
++        }
++    } restore(TempVertexBuffer);
++
++    if (ViewWidth != WideMelon::NativeWidth)
++        ApplyWideLayout();
++
+     Vertex clippedvertices[10];
+     Vertex* reusedvertices[2];
+     int clipstart = 0;
+@@ -2509,6 +2582,14 @@ void GPU3D::VBlank() noexcept
+                 RenderNumPolygons = NumPolygons;
+                 RenderFrameIdentical = false;
+ 
++                // two frames in a row, so a passing black fade doesn't count
++                WideDimFrames = WideDimSeen ? std::min(WideDimFrames + 1, 2) : 0;
++                WideMenuOpen.store(ViewWidth != WideMelon::NativeWidth && WideDimFrames >= 2,
++                                   std::memory_order_relaxed);
++                WideStretchFlat = WideArtSeen && !WideDimSeen;
++                WideDimSeen = false;
++                WideArtSeen = false;
++
+             }
+             else
+             {
+diff --git a/melonDS-android-lib/src/GPU3D.h b/melonDS-android-lib/src/GPU3D.h
+index bc89864..460da57 100644
+--- a/melonDS-android-lib/src/GPU3D.h
++++ b/melonDS-android-lib/src/GPU3D.h
+@@ -20,6 +20,7 @@
+ #define GPU3D_H
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ 
+ #include "Savestate.h"
+@@ -134,6 +135,7 @@ public:
+     // Width of the 3D view in native pixels (256 = stock DS).
+     void SetViewWidth(int width) noexcept;
+     [[nodiscard]] int GetViewWidth() const noexcept { return ViewWidth; }
++    [[nodiscard]] bool IsWideMenuOpen() const noexcept { return WideMenuOpen.load(std::memory_order_relaxed); }
+     u32* GetLine(int line) noexcept;
+     [[nodiscard]] bool GetLiveRenderProductIdentity(
+         LiveRenderProductIdentity& outIdentity) const noexcept;
+@@ -218,6 +220,14 @@ private:
+     u16 RenderXPos = 0;
+     int ViewWidth = 256;
+ 
++    // IE2 widescreen layout: stretch full screen quads, move the menu aside
++    bool WideDimSeen = false;
++    bool WideArtSeen = false;
++    bool WideStretchFlat = false;
++    int WideDimFrames = 0;
++    std::atomic<bool> WideMenuOpen {false};
++    void ApplyWideLayout() noexcept;
++
+ public:
+     FIFO<CmdFIFOEntry, 256> CmdFIFO {};
+     FIFO<CmdFIFOEntry, 4> CmdPIPE {};
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
 index 80bf55b..de1e11a 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
@@ -155,10 +318,10 @@ index 80bf55b..de1e11a 100644
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..268b4ac 100644
+index d37f582..99b6cf7 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-@@ -80,13 +80,56 @@ void main()
+@@ -80,13 +80,69 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -184,6 +347,19 @@ index d37f582..268b4ac 100644
 +                edge = 255 - edge;
 +                val3 = other;
 +                compmode = 1;
++            }
++            // a portrait or banner on the edge: if the scene shows elsewhere on
++            // the line, take the fade settings from there instead of smearing it
++            for (int i = 0; i < 32 && compmode > 4; i++)
++            {
++                int sx = fTexcoord.x < 0.0 ? i * 8 + 4 : 251 - i * 8;
++                ivec4 probe = ivec4(texelFetch(ScreenTex, ivec2(512 + sx, y), 0));
++                if ((probe.a & 0xF) <= 4)
++                {
++                    edge = sx;
++                    val3 = probe;
++                    compmode = probe.a & 0xF;
++                }
 +            }
 +            ivec4 val1 = ivec4(texelFetch(ScreenTex, ivec2(edge, y), 0));
 +            ivec4 val2 = ivec4(texelFetch(ScreenTex, ivec2(256 + edge, y), 0));
@@ -212,9 +388,9 @@ index d37f582..268b4ac 100644
 +                    else if (compmode == 3)
 +                        wing -= ((wing * val3.g) + 0x7) >> 4;
 +                }
-+                else if (othermode > 4)
++                else
 +                {
-+                    // 2D covers both edges (banner, full screen effect): stretch it out
++                    // the line is 2D all the way across (banner strip): stretch it out
 +                    wing = val1;
 +                }
 +            }
