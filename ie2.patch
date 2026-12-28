@@ -164,10 +164,10 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..2cb7ceb 100644
+index 302ec8b..43e8386 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
-@@ -955,8 +955,89 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+@@ -955,8 +955,81 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
             a->Position[3] == b->Position[3];
  }
  
@@ -197,32 +197,24 @@ index 302ec8b..2cb7ceb 100644
 +    for (int i = 0; i < count; i++)
 +        reaches |= std::abs(v[i].Position[0]) >= edge - 16;
 +
-+    // screen dimming, flashes and other single quads bigger than the screen
-+    const bool large = reaches && width >= 150 && height >= 150;
++    const bool large = reaches && width >= 100 && height >= 90;
 +    if (large)
 +    {
 +        const bool black = !(v[0].Color[0] >> 15) && !(v[0].Color[1] >> 15) && !(v[0].Color[2] >> 15);
 +        if (width >= 250 && height >= 188 && black
 +            && ((CurPolygonAttr >> 16) & 0x1F) == 16 && ((TexParam >> 26) & 0x7) == 0)
 +            WideDimSeen = true;
-+        else
++        else if (width >= 150 && height >= 150)
 +            WideArtSeen = true;
++    }
 +
-+        // undo the squeeze so it fills the wide picture
++    // Screen dimming and transition art: undo the squeeze so they fill the wide
++    // picture. Art is often cut into many small pieces, so once a full screen
++    // animation is running every flat polygon is stretched together.
++    if (large || WideStretchFlat)
++    {
 +        for (int i = 0; i < count; i++)
 +            v[i].Position[0] = (s32)(((s64)v[i].Position[0] * ViewWidth) / WideMelon::NativeWidth);
-+    }
-+    else if (WideStretchFlat)
-+    {
-+        // Art cut into small pieces during a full screen animation: only drag its
-+        // outer border to the sides, so shapes inside (lightning bolt) keep their
-+        // proportions. Done per vertex, so neighbouring pieces stay joined.
-+        for (int i = 0; i < count; i++)
-+        {
-+            const s32 x = v[i].Position[0];
-+            if (std::abs(x) >= edge - 16 && std::abs(x) < (s32)w)
-+                v[i].Position[0] = x < 0 ? -(s32)w : (s32)w;
-+        }
 +    }
 +    else if (IsWideMenuOpen())
 +    {
@@ -257,7 +249,7 @@ index 302ec8b..2cb7ceb 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2509,6 +2590,14 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2582,14 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
