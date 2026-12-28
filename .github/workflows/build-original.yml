@@ -1,0 +1,56 @@
+name: APK WideMelon original
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: pruefsumme/widemelon-android
+          ref: fcfb30c5daec1d1d6db2feb2ff36201d49e91476
+          submodules: recursive
+          path: src
+
+      # no patch here: the untouched emulator, to compare speed
+      - name: Install next to the other apps
+        working-directory: src
+        run: sed -i 's/applicationId = "io.github.pruefsumme.widemelon"/applicationId = "io.github.pruefsumme.widemelon.orig"/' app/build.gradle.kts
+
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: zulu
+
+      - name: Accept Android SDK licenses
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal
+
+      # throwaway signing key, only for your own device
+      - name: Create signing key
+        working-directory: src
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ie2.jks" -storepass ie2build -keypass ie2build \
+            -alias ie2 -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ie2"
+          cat >> local.properties <<PROPS
+          MELONDS_KEYSTORE=$RUNNER_TEMP/ie2.jks
+          MELONDS_KEYSTORE_PASSWORD=ie2build
+          MELONDS_KEY_ALIAS=ie2
+          MELONDS_KEY_PASSWORD=ie2build
+          PROPS
+
+      - name: Build APK
+        working-directory: src
+        run: ./gradlew :app:assembleGitHubProdRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: widemelon-original
+          path: src/app/build/outputs/apk/gitHubProd/release/*.apk
