@@ -164,10 +164,10 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..43e8386 100644
+index 302ec8b..7addd01 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
-@@ -955,8 +955,81 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+@@ -955,8 +955,88 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
             a->Position[3] == b->Position[3];
  }
  
@@ -197,22 +197,16 @@ index 302ec8b..43e8386 100644
 +    for (int i = 0; i < count; i++)
 +        reaches |= std::abs(v[i].Position[0]) >= edge - 16;
 +
-+    const bool large = reaches && width >= 100 && height >= 90;
++    // screen dimming, flashes and other single quads bigger than the screen
++    const bool large = reaches && width >= 150 && height >= 150;
 +    if (large)
 +    {
 +        const bool black = !(v[0].Color[0] >> 15) && !(v[0].Color[1] >> 15) && !(v[0].Color[2] >> 15);
 +        if (width >= 250 && height >= 188 && black
 +            && ((CurPolygonAttr >> 16) & 0x1F) == 16 && ((TexParam >> 26) & 0x7) == 0)
 +            WideDimSeen = true;
-+        else if (width >= 150 && height >= 150)
-+            WideArtSeen = true;
-+    }
 +
-+    // Screen dimming and transition art: undo the squeeze so they fill the wide
-+    // picture. Art is often cut into many small pieces, so once a full screen
-+    // animation is running every flat polygon is stretched together.
-+    if (large || WideStretchFlat)
-+    {
++        // undo the squeeze so it fills the wide picture
 +        for (int i = 0; i < count; i++)
 +            v[i].Position[0] = (s32)(((s64)v[i].Position[0] * ViewWidth) / WideMelon::NativeWidth);
 +    }
@@ -223,6 +217,19 @@ index 302ec8b..43e8386 100644
 +        const s32 shift = (s32)((w * (ViewWidth - WideMelon::NativeWidth)) / ViewWidth);
 +        for (int i = 0; i < count; i++)
 +            v[i].Position[0] += centre < 115 ? -shift : shift;
++    }
++    else
++    {
++        // Art drawn past the sides of the 4:3 screen (lightning transition): drag
++        // only those outside vertices to the sides of the wide picture, so shapes
++        // inside keep their proportions. The interface stays on screen, so it is
++        // never touched. No state between frames, so nothing can flicker.
++        for (int i = 0; i < count; i++)
++        {
++            const s32 x = v[i].Position[0];
++            if (std::abs(x) > edge + 96 && std::abs(x) < (s32)w)
++                v[i].Position[0] = x < 0 ? -(s32)w : (s32)w;
++        }
 +    }
 +}
 +
@@ -249,7 +256,7 @@ index 302ec8b..43e8386 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2509,6 +2582,14 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2589,12 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
@@ -257,15 +264,13 @@ index 302ec8b..43e8386 100644
 +                WideDimFrames = WideDimSeen ? std::min(WideDimFrames + 1, 2) : 0;
 +                WideMenuOpen.store(ViewWidth != WideMelon::NativeWidth && WideDimFrames >= 2,
 +                                   std::memory_order_relaxed);
-+                WideStretchFlat = WideArtSeen && !WideDimSeen;
 +                WideDimSeen = false;
-+                WideArtSeen = false;
 +
              }
              else
              {
 diff --git a/melonDS-android-lib/src/GPU3D.h b/melonDS-android-lib/src/GPU3D.h
-index bc89864..460da57 100644
+index bc89864..d166a19 100644
 --- a/melonDS-android-lib/src/GPU3D.h
 +++ b/melonDS-android-lib/src/GPU3D.h
 @@ -20,6 +20,7 @@
@@ -284,14 +289,12 @@ index bc89864..460da57 100644
      u32* GetLine(int line) noexcept;
      [[nodiscard]] bool GetLiveRenderProductIdentity(
          LiveRenderProductIdentity& outIdentity) const noexcept;
-@@ -218,6 +220,14 @@ private:
+@@ -218,6 +220,12 @@ private:
      u16 RenderXPos = 0;
      int ViewWidth = 256;
  
 +    // IE2 widescreen layout: stretch full screen quads, move the menu aside
 +    bool WideDimSeen = false;
-+    bool WideArtSeen = false;
-+    bool WideStretchFlat = false;
 +    int WideDimFrames = 0;
 +    std::atomic<bool> WideMenuOpen {false};
 +    void ApplyWideLayout() noexcept;
@@ -300,10 +303,18 @@ index bc89864..460da57 100644
      FIFO<CmdFIFOEntry, 256> CmdFIFO {};
      FIFO<CmdFIFOEntry, 4> CmdPIPE {};
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..de1e11a 100644
+index 80bf55b..2bddc0f 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
-@@ -275,11 +275,11 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
+ {
+     CompScaleLoc = glGetUniformLocation(CompShader, "u3DScale");
+     WideRatioLoc = glGetUniformLocation(CompShader, "uWideRatio");
++    WideRowProbeLoc = glGetUniformLocation(CompShader, "uRowProbe");
+     WideOffsetLoc = glGetUniformLocation(CompShader, "uWideOffset");
+     WideSceneLoc = glGetUniformLocation(CompShader, "uWideScene");
+     WideBrightnessLoc = glGetUniformLocation(CompShader, "uWideBrightness");
+@@ -275,11 +276,11 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
      glUniform1ui(CompScaleLoc, Scale);
  
      // Same rule as desktop WideMelon: only widen frames where engine A shows
@@ -317,11 +328,58 @@ index 80bf55b..de1e11a 100644
          && unitA.Enabled
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
+@@ -302,6 +303,24 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+                         GL_UNSIGNED_BYTE, gpu.Framebuffer[backbuf][1].get());
+     }
+ 
++    if (wideScene && gpu.Framebuffer[backbuf][1])
++    {
++        // the wing shader needs to know where each line shows the scene
++        const u32* pixels = gpu.Framebuffer[backbuf][1].get();
++        u32 probes[192];
++        for (int y = 0; y < 192; y++)
++        {
++            const u32* mode = &pixels[y * (256*3 + 1) + 512];
++            u32 left = 256, right = 256;
++            for (int i = 0; i < 32 && left == 256; i++)
++                if (((mode[i*8 + 4] >> 24) & 0xF) <= 4) left = i*8 + 4;
++            for (int i = 0; i < 32 && right == 256; i++)
++                if (((mode[251 - i*8] >> 24) & 0xF) <= 4) right = 251 - i*8;
++            probes[y] = left | (right << 16);
++        }
++        glUniform4uiv(WideRowProbeLoc, 48, probes);
++    }
++
+     glActiveTexture(GL_TEXTURE1);
+     renderer.SetupAccelFrame();
+ 
+diff --git a/melonDS-android-lib/src/GPU_OpenGL.h b/melonDS-android-lib/src/GPU_OpenGL.h
+index d822f56..e069b3a 100644
+--- a/melonDS-android-lib/src/GPU_OpenGL.h
++++ b/melonDS-android-lib/src/GPU_OpenGL.h
+@@ -57,6 +57,7 @@ private:
+     GLuint CompShader {};
+     GLuint CompScaleLoc = 0;
+     GLint WideRatioLoc = -1;
++    GLint WideRowProbeLoc = -1;
+     GLint WideOffsetLoc = -1;
+     GLint WideSceneLoc = -1;
+     GLint WideBrightnessLoc = -1;
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..99b6cf7 100644
+index d37f582..2c376c5 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-@@ -80,13 +80,69 @@ void main()
+@@ -58,6 +58,9 @@ uniform ivec2 uWideBrightness;
+ 
+ uniform usampler2D ScreenTex;
+ uniform sampler2D _3DTex;
++// per bottom screen line: first column showing the scene, from the left (low
++// half) and from the right (high half)
++uniform uvec4 uRowProbe[48];
+ 
+ smooth in vec2 fTexcoord;
+ 
+@@ -80,13 +83,70 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -350,15 +408,16 @@ index d37f582..99b6cf7 100644
 +            }
 +            // a portrait or banner on the edge: if the scene shows elsewhere on
 +            // the line, take the fade settings from there instead of smearing it
-+            for (int i = 0; i < 32 && compmode > 4; i++)
++            if (compmode > 4)
 +            {
-+                int sx = fTexcoord.x < 0.0 ? i * 8 + 4 : 251 - i * 8;
-+                ivec4 probe = ivec4(texelFetch(ScreenTex, ivec2(512 + sx, y), 0));
-+                if ((probe.a & 0xF) <= 4)
++                // found on the CPU, once per line (256: none on this line)
++                uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
++                int sx = int((fTexcoord.x < 0.0 ? info : info >> 16) & 0xFFFFu);
++                if (sx < 256)
 +                {
 +                    edge = sx;
-+                    val3 = probe;
-+                    compmode = probe.a & 0xF;
++                    val3 = ivec4(texelFetch(ScreenTex, ivec2(512 + sx, y), 0));
++                    compmode = val3.a & 0xF;
 +                }
 +            }
 +            ivec4 val1 = ivec4(texelFetch(ScreenTex, ivec2(edge, y), 0));
