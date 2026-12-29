@@ -170,7 +170,7 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..40b357b 100644
+index 302ec8b..2937208 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
 @@ -19,6 +19,7 @@
@@ -181,7 +181,7 @@ index 302ec8b..40b357b 100644
  #include "NDS.h"
  #include "GPU.h"
  #include "WideMelon.h"
-@@ -955,8 +956,87 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+@@ -955,8 +956,89 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
             a->Position[3] == b->Position[3];
  }
  
@@ -219,7 +219,9 @@ index 302ec8b..40b357b 100644
 +    // gradient, the bolt being a hole in it. Zoom the whole mesh by the same
 +    // factor both ways: it fills the wide screen and keeps its exact shape.
 +    // Nothing else is matched, and no state is kept between frames.
-+    if (texFormat == 3 && texWidth == 8 && texHeight == 16)
++    // Sprites of that size exist too (shot sparks): those have a transparent
++    // colour 0 or repeat/flip bits, the gradient has neither.
++    if (texFormat == 3 && texWidth == 8 && texHeight == 16 && !(TexParam & 0x200F0000))
 +    {
 +        for (int i = 0; i < count; i++)
 +        {
@@ -269,7 +271,7 @@ index 302ec8b..40b357b 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2477,6 +2557,85 @@ bool YSort(Polygon* a, Polygon* b)
+@@ -2477,6 +2559,85 @@ bool YSort(Polygon* a, Polygon* b)
      return a->SortKey < b->SortKey;
  }
  
@@ -355,7 +357,7 @@ index 302ec8b..40b357b 100644
  void GPU3D::VBlank() noexcept
  {
      if (GeometryEnabled)
-@@ -2485,6 +2644,9 @@ void GPU3D::VBlank() noexcept
+@@ -2485,6 +2646,9 @@ void GPU3D::VBlank() noexcept
          {
              if (FlushRequest)
              {
@@ -365,7 +367,7 @@ index 302ec8b..40b357b 100644
                  if (NumPolygons)
                  {
                      // separate translucent polygons from opaque ones
-@@ -2509,6 +2671,7 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2673,7 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
@@ -499,20 +501,29 @@ index d822f56..e069b3a 100644
      GLint WideSceneLoc = -1;
      GLint WideBrightnessLoc = -1;
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..9787f12 100644
+index d37f582..b15613f 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-@@ -58,6 +58,9 @@ uniform ivec2 uWideBrightness;
+@@ -49,6 +49,8 @@ const char* kCompositorFS_Nearest = R"(#version 320 es
+ // highp: wide 3D coordinates go past 2048 at higher scales, which mediump
+ // (real fp16 on some GPUs) can't represent exactly.
+ precision highp float;
++// mediump int is 16 bits on real GPUs, too small for the packed row probes
++precision highp int;
+ precision mediump usampler2D;
+ 
+ uniform uint u3DScale;
+@@ -58,6 +60,9 @@ uniform ivec2 uWideBrightness;
  
  uniform usampler2D ScreenTex;
  uniform sampler2D _3DTex;
 +// per bottom screen line: first column showing the scene, from the left (low
 +// half) and from the right (high half)
-+uniform uvec4 uRowProbe[48];
++uniform highp uvec4 uRowProbe[48];
  
  smooth in vec2 fTexcoord;
  
-@@ -80,13 +83,73 @@ void main()
+@@ -80,13 +85,73 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -547,7 +558,7 @@ index d37f582..9787f12 100644
 +            if (compmode > 4 || tinted)
 +            {
 +                // found on the CPU, once per line (256: none on this line)
-+                uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
++                highp uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
 +                int sx = int((fTexcoord.x < 0.0 ? info : info >> 16) & 0xFFFFu);
 +                if (sx < 256)
 +                {
