@@ -1,8 +1,8 @@
 diff --git a/app/src/main/cpp/MelonInstance.cpp b/app/src/main/cpp/MelonInstance.cpp
-index 175ef2a..7973d03 100644
+index 175ef2a..6b316a0 100644
 --- a/app/src/main/cpp/MelonInstance.cpp
 +++ b/app/src/main/cpp/MelonInstance.cpp
-@@ -3972,7 +3972,16 @@ void MelonInstance::touchScreen(u16 x, u16 y)
+@@ -3972,7 +3972,22 @@ void MelonInstance::touchScreen(u16 x, u16 y)
  {
      abortExactLiveGuide(
          static_cast<std::uint32_t>(ExactLiveGuide::AbortReason::ExternalTouch));
@@ -15,6 +15,12 @@ index 175ef2a..7973d03 100644
 +        const int wing = (nds->GPU.GPU3D.GetViewWidth() - 256) / 2;
 +        const int wideX = touchX + wing;
 +        touchX = wideX < 160 ? wideX : wideX - 2 * wing;
++    }
++    else if (nds->GPU.GPU3D.IsWideBagShown() && y < 36 && touchX >= 256
++        && (nds->GPU.GPU2D_A.DispCnt & 0x108) == 0x108)
++    {
++        // the bag icon was moved into the right wing
++        touchX -= (nds->GPU.GPU3D.GetViewWidth() - 256) / 2;
 +    }
 +    nds->TouchScreen(static_cast<u16>(std::clamp(touchX, 0, 255)), y);
  }
@@ -164,10 +170,18 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..33ba2a5 100644
+index 302ec8b..40b357b 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
-@@ -955,8 +955,95 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+@@ -19,6 +19,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <algorithm>
++#include <vector>
+ #include "NDS.h"
+ #include "GPU.h"
+ #include "WideMelon.h"
+@@ -955,8 +956,87 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
             a->Position[3] == b->Position[3];
  }
  
@@ -230,14 +244,6 @@ index 302ec8b..33ba2a5 100644
 +        for (int i = 0; i < count; i++)
 +            v[i].Position[0] = (s32)(((s64)v[i].Position[0] * ViewWidth) / WideMelon::NativeWidth);
 +    }
-+    else if (IsWideMenuOpen())
-+    {
-+        // menu open: the left column goes left, the boxes on the right go right
-+        const s64 centre = (((s64)(minx + maxx) / 2) * ViewWidth * 128) / ((s64)WideMelon::NativeWidth * w) + 128;
-+        const s32 shift = (s32)((w * (ViewWidth - WideMelon::NativeWidth)) / ViewWidth);
-+        for (int i = 0; i < count; i++)
-+            v[i].Position[0] += centre < 115 ? -shift : shift;
-+    }
 +}
 +
  void GPU3D::SubmitPolygon() noexcept
@@ -263,21 +269,112 @@ index 302ec8b..33ba2a5 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2509,6 +2596,12 @@ void GPU3D::VBlank() noexcept
+@@ -2477,6 +2557,85 @@ bool YSort(Polygon* a, Polygon* b)
+     return a->SortKey < b->SortKey;
+ }
+ 
++// Moves the flat (2D) interface quads of a finished frame towards the sides of
++// the wide screen.
++void GPU3D::ApplyWideShift() noexcept
++{
++    const bool wide = ViewWidth != WideMelon::NativeWidth;
++    const bool menu = wide && WideDimSeen;
++    bool bag = false;
++    WideDimSeen = false;
++
++    std::vector<std::pair<Vertex*, s32>> moves; // vertex, new x in 1/16 pixel
++    const s32 shift = wide ? ((ViewWidth - WideMelon::NativeWidth) / 2) * 256 / ViewWidth : 0;
++
++    for (u32 i = 0; wide && i < NumPolygons; i++)
++    {
++        Polygon& poly = CurPolygonRAM[i];
++        const u32 count = poly.NumVertices;
++        if (count < 3) continue;
++
++        const s32 w = poly.Vertices[0]->Position[3];
++        s32 minx = 512, maxx = 0, miny = 512, maxy = 0;
++        bool flat = true;
++        for (u32 j = 0; j < count; j++)
++        {
++            const Vertex* v = poly.Vertices[j];
++            flat &= v->Position[3] == w;
++            minx = std::min(minx, v->FinalPosition[0]); maxx = std::max(maxx, v->FinalPosition[0]);
++            miny = std::min(miny, v->FinalPosition[1]); maxy = std::max(maxy, v->FinalPosition[1]);
++        }
++        if (!flat) continue;
++
++        const u32 texFormat = (poly.TexParam >> 26) & 0x7;
++        const u32 texWidth = 8 << ((poly.TexParam >> 20) & 0x7);
++        const u32 texHeight = 8 << ((poly.TexParam >> 23) & 0x7);
++        if (texFormat == 3 && texWidth == 8 && texHeight == 16) continue; // lightning
++
++        if (maxx - minx >= 150 && maxy - miny >= 150)
++        {
++            // the dimming quad stops one pixel short of the edge
++            if (menu && texFormat == 0 && ((poly.Attr >> 16) & 0x1F) == 16)
++            {
++                for (u32 j = 0; j < count; j++)
++                {
++                    Vertex* v = poly.Vertices[j];
++                    if (v->FinalPosition[0] >= 253) moves.push_back({v, 256 * 16});
++                    else if (v->FinalPosition[0] <= 2) moves.push_back({v, 0});
++                }
++            }
++            continue;
++        }
++
++        // the bag icon in the top right corner sits against the edge at all times
++        const bool isBag = texFormat == 3 && minx >= 197 && minx <= 201
++            && maxx >= 221 && maxx <= 225 && miny <= 2 && maxy >= 31 && maxy <= 35;
++        bag |= isBag;
++
++        if (!menu && !isBag) continue;
++
++        // menu open: the left column goes left, the boxes on the right go right
++        const s32 centre = ((minx + maxx) / 2 - 128) * ViewWidth / WideMelon::NativeWidth + 128;
++        const s32 dx = (!isBag && centre < 115) ? -shift : shift;
++        for (u32 j = 0; j < count; j++)
++        {
++            Vertex* v = poly.Vertices[j];
++            moves.push_back({v, std::clamp(v->FinalPosition[0] + dx, 0, 256) * 16});
++        }
++    }
++
++    // vertices are shared along polygon strips: targets are absolute, so
++    // writing one twice is harmless
++    for (const auto& [v, x] : moves)
++    {
++        v->FinalPosition[0] = x >> 4;
++        v->HiresPosition[0] = x;
++    }
++
++    WideMenuOpen.store(menu, std::memory_order_relaxed);
++    WideBagShown.store(bag, std::memory_order_relaxed);
++}
++
+ void GPU3D::VBlank() noexcept
+ {
+     if (GeometryEnabled)
+@@ -2485,6 +2644,9 @@ void GPU3D::VBlank() noexcept
+         {
+             if (FlushRequest)
+             {
++                // done here, on the whole frame, so nothing lags a frame behind
++                ApplyWideShift();
++
+                 if (NumPolygons)
+                 {
+                     // separate translucent polygons from opaque ones
+@@ -2509,6 +2671,7 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
-+                // two frames in a row, so a passing black fade doesn't count
-+                WideDimFrames = WideDimSeen ? std::min(WideDimFrames + 1, 2) : 0;
-+                WideMenuOpen.store(ViewWidth != WideMelon::NativeWidth && WideDimFrames >= 2,
-+                                   std::memory_order_relaxed);
-+                WideDimSeen = false;
 +
              }
              else
              {
 diff --git a/melonDS-android-lib/src/GPU3D.h b/melonDS-android-lib/src/GPU3D.h
-index bc89864..d166a19 100644
+index bc89864..ce1917c 100644
 --- a/melonDS-android-lib/src/GPU3D.h
 +++ b/melonDS-android-lib/src/GPU3D.h
 @@ -20,6 +20,7 @@
@@ -288,29 +385,31 @@ index bc89864..d166a19 100644
  #include <memory>
  
  #include "Savestate.h"
-@@ -134,6 +135,7 @@ public:
+@@ -134,6 +135,8 @@ public:
      // Width of the 3D view in native pixels (256 = stock DS).
      void SetViewWidth(int width) noexcept;
      [[nodiscard]] int GetViewWidth() const noexcept { return ViewWidth; }
 +    [[nodiscard]] bool IsWideMenuOpen() const noexcept { return WideMenuOpen.load(std::memory_order_relaxed); }
++    [[nodiscard]] bool IsWideBagShown() const noexcept { return WideBagShown.load(std::memory_order_relaxed); }
      u32* GetLine(int line) noexcept;
      [[nodiscard]] bool GetLiveRenderProductIdentity(
          LiveRenderProductIdentity& outIdentity) const noexcept;
-@@ -218,6 +220,12 @@ private:
+@@ -218,6 +221,13 @@ private:
      u16 RenderXPos = 0;
      int ViewWidth = 256;
  
 +    // IE2 widescreen layout: stretch full screen quads, move the menu aside
 +    bool WideDimSeen = false;
-+    int WideDimFrames = 0;
 +    std::atomic<bool> WideMenuOpen {false};
++    std::atomic<bool> WideBagShown {false};
++    void ApplyWideShift() noexcept;
 +    void ApplyWideLayout() noexcept;
 +
  public:
      FIFO<CmdFIFOEntry, 256> CmdFIFO {};
      FIFO<CmdFIFOEntry, 4> CmdPIPE {};
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..b993c5e 100644
+index 80bf55b..3aec125 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
 @@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
@@ -335,7 +434,7 @@ index 80bf55b..b993c5e 100644
          && unitA.Enabled
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
-@@ -302,6 +303,31 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -302,6 +303,51 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
                          GL_UNSIGNED_BYTE, gpu.Framebuffer[backbuf][1].get());
      }
  
@@ -354,11 +453,31 @@ index 80bf55b..b993c5e 100644
 +                u32 compmode = (line[512 + x] >> 24) & 0xF;
 +                return compmode <= 4 && !(compmode == 1 && (line[x] & 0x3F3F3F));
 +            };
-+            u32 left = 256, right = 256;
-+            for (int x = 0; x < 256 && left == 256; x++)
-+                if (clean(x)) left = x;
-+            for (int x = 255; x >= 0 && right == 256; x--)
-+                if (clean(x)) right = x;
++            // which column should the wing on each side be composed from?
++            // Only used by the shader when the edge itself is covered by 2D.
++            auto pick = [line, &clean](int edge, int step) -> u32
++            {
++                if (clean(edge)) return edge;
++                int run = 0;
++                while (run < 256 && !clean(edge + run*step)) run++;
++                // a narrow element (portrait sliding in, text...): show the scene
++                if (run < 96) return run < 256 ? edge + run*step : 256;
++                // a wide strip (banner background): extend its main 2D layer,
++                // not whatever happens to be passing over the edge
++                u16 count[64] = {};
++                for (int x = 0; x < 256; x++)
++                    if (!clean(x)) count[(line[x] >> 24) & 0x3F]++;
++                u32 layer = 0;
++                for (u32 i = 1; i < 64; i++)
++                    if (count[i] > count[layer]) layer = i;
++                for (int i = 0; i < 256; i++)
++                {
++                    int x = edge + i*step;
++                    if (!clean(x) && ((line[x] >> 24) & 0x3F) == layer) return x;
++                }
++                return edge;
++            };
++            u32 left = pick(0, 1), right = pick(255, -1);
 +            probes[y] = left | (right << 16);
 +        }
 +        glUniform4uiv(WideRowProbeLoc, 48, probes);
