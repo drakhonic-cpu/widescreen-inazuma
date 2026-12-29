@@ -164,10 +164,10 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..7addd01 100644
+index 302ec8b..33ba2a5 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
-@@ -955,8 +955,88 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+@@ -955,8 +955,95 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
             a->Position[3] == b->Position[3];
  }
  
@@ -197,8 +197,28 @@ index 302ec8b..7addd01 100644
 +    for (int i = 0; i < count; i++)
 +        reaches |= std::abs(v[i].Position[0]) >= edge - 16;
 +
-+    // screen dimming, flashes and other single quads bigger than the screen
-+    const bool large = reaches && width >= 150 && height >= 150;
++    const u32 texFormat = (TexParam >> 26) & 0x7;
++    const u32 texWidth = 8 << ((TexParam >> 20) & 0x7);
++    const u32 texHeight = 8 << ((TexParam >> 23) & 0x7);
++
++    // The lightning transition is a mesh of pieces textured with a tiny 8x16
++    // gradient, the bolt being a hole in it. Zoom the whole mesh by the same
++    // factor both ways: it fills the wide screen and keeps its exact shape.
++    // Nothing else is matched, and no state is kept between frames.
++    if (texFormat == 3 && texWidth == 8 && texHeight == 16)
++    {
++        for (int i = 0; i < count; i++)
++        {
++            v[i].Position[0] = (s32)(((s64)v[i].Position[0] * ViewWidth) / WideMelon::NativeWidth);
++            v[i].Position[1] = (s32)(((s64)v[i].Position[1] * ViewWidth) / WideMelon::NativeWidth);
++        }
++        return;
++    }
++
++    // Screen dimming and the flashes behind the lightning: plain full screen
++    // quads. Anything else (players, interface) is never resized.
++    const bool large = reaches && width >= 150 && height >= 150
++        && (texFormat == 0 || (texFormat == 6 && texWidth == 16 && texHeight == 16));
 +    if (large)
 +    {
 +        const bool black = !(v[0].Color[0] >> 15) && !(v[0].Color[1] >> 15) && !(v[0].Color[2] >> 15);
@@ -218,19 +238,6 @@ index 302ec8b..7addd01 100644
 +        for (int i = 0; i < count; i++)
 +            v[i].Position[0] += centre < 115 ? -shift : shift;
 +    }
-+    else
-+    {
-+        // Art drawn past the sides of the 4:3 screen (lightning transition): drag
-+        // only those outside vertices to the sides of the wide picture, so shapes
-+        // inside keep their proportions. The interface stays on screen, so it is
-+        // never touched. No state between frames, so nothing can flicker.
-+        for (int i = 0; i < count; i++)
-+        {
-+            const s32 x = v[i].Position[0];
-+            if (std::abs(x) > edge + 96 && std::abs(x) < (s32)w)
-+                v[i].Position[0] = x < 0 ? -(s32)w : (s32)w;
-+        }
-+    }
 +}
 +
  void GPU3D::SubmitPolygon() noexcept
@@ -239,14 +246,14 @@ index 302ec8b..7addd01 100644
 +    struct RestoreX
 +    {
 +        Vertex* v;
-+        s32 x[4];
++        s32 x[4], y[4];
 +        explicit RestoreX(Vertex* buffer) : v(buffer)
 +        {
-+            for (int i = 0; i < 4; i++) x[i] = v[i].Position[0];
++            for (int i = 0; i < 4; i++) { x[i] = v[i].Position[0]; y[i] = v[i].Position[1]; }
 +        }
 +        ~RestoreX()
 +        {
-+            for (int i = 0; i < 4; i++) v[i].Position[0] = x[i];
++            for (int i = 0; i < 4; i++) { v[i].Position[0] = x[i]; v[i].Position[1] = y[i]; }
 +        }
 +    } restore(TempVertexBuffer);
 +
@@ -256,7 +263,7 @@ index 302ec8b..7addd01 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2509,6 +2589,12 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2596,12 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
