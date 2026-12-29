@@ -170,7 +170,7 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..2937208 100644
+index 302ec8b..d238c05 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
 @@ -19,6 +19,7 @@
@@ -271,7 +271,7 @@ index 302ec8b..2937208 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2477,6 +2559,85 @@ bool YSort(Polygon* a, Polygon* b)
+@@ -2477,6 +2559,158 @@ bool YSort(Polygon* a, Polygon* b)
      return a->SortKey < b->SortKey;
  }
  
@@ -286,6 +286,11 @@ index 302ec8b..2937208 100644
 +
 +    std::vector<std::pair<Vertex*, s32>> moves; // vertex, new x in 1/16 pixel
 +    const s32 shift = wide ? ((ViewWidth - WideMelon::NativeWidth) / 2) * 256 / ViewWidth : 0;
++
++    // interface quads are flat and all drawn at the same depth
++    struct Quad { Polygon* poly; s32 minx, maxx, miny, maxy, texWidth, texHeight; };
++    std::vector<Quad> ui;
++    bool advantageFrame = false;
 +
 +    for (u32 i = 0; wide && i < NumPolygons; i++)
 +    {
@@ -306,8 +311,8 @@ index 302ec8b..2937208 100644
 +        if (!flat) continue;
 +
 +        const u32 texFormat = (poly.TexParam >> 26) & 0x7;
-+        const u32 texWidth = 8 << ((poly.TexParam >> 20) & 0x7);
-+        const u32 texHeight = 8 << ((poly.TexParam >> 23) & 0x7);
++        const s32 texWidth = 8 << ((poly.TexParam >> 20) & 0x7);
++        const s32 texHeight = 8 << ((poly.TexParam >> 23) & 0x7);
 +        if (texFormat == 3 && texWidth == 8 && texHeight == 16) continue; // lightning
 +
 +        if (maxx - minx >= 150 && maxy - miny >= 150)
@@ -326,19 +331,87 @@ index 302ec8b..2937208 100644
 +        }
 +
 +        // the bag icon in the top right corner sits against the edge at all times
-+        const bool isBag = texFormat == 3 && minx >= 197 && minx <= 201
-+            && maxx >= 221 && maxx <= 225 && miny <= 2 && maxy >= 31 && maxy <= 35;
-+        bag |= isBag;
-+
-+        if (!menu && !isBag) continue;
-+
-+        // menu open: the left column goes left, the boxes on the right go right
-+        const s32 centre = ((minx + maxx) / 2 - 128) * ViewWidth / WideMelon::NativeWidth + 128;
-+        const s32 dx = (!isBag && centre < 115) ? -shift : shift;
-+        for (u32 j = 0; j < count; j++)
++        if (texFormat == 3 && minx >= 197 && minx <= 201
++            && maxx >= 221 && maxx <= 225 && miny <= 2 && maxy >= 31 && maxy <= 35)
 +        {
-+            Vertex* v = poly.Vertices[j];
-+            moves.push_back({v, std::clamp(v->FinalPosition[0] + dx, 0, 256) * 16});
++            bag = true;
++            for (u32 j = 0; j < count; j++)
++            {
++                Vertex* v = poly.Vertices[j];
++                moves.push_back({v, std::min(v->FinalPosition[0] + shift, 256) * 16});
++            }
++            continue;
++        }
++
++        if (w != 6144) continue; // characters and scenery keep their place
++
++        ui.push_back({&poly, minx, maxx, miny, maxy, texWidth, texHeight});
++        // the 256x32 frame around the advantage gauge of challenges and matches
++        advantageFrame |= texWidth == 256 && texHeight == 32 && miny <= 1
++            && maxy >= 31 && maxy <= 33 && minx >= 30 && minx <= 34 && maxx >= 221 && maxx <= 225;
++    }
++
++    if (menu)
++    {
++        // move each window as a whole: quads that touch belong together
++        std::vector<u32> parent(ui.size());
++        for (u32 i = 0; i < parent.size(); i++) parent[i] = i;
++        auto root = [&parent](u32 i)
++        {
++            while (parent[i] != i) i = parent[i] = parent[parent[i]];
++            return i;
++        };
++        for (u32 i = 0; i < ui.size(); i++)
++            for (u32 j = i + 1; j < ui.size(); j++)
++                if (ui[i].minx <= ui[j].maxx + 1 && ui[j].minx <= ui[i].maxx + 1
++                    && ui[i].miny <= ui[j].maxy + 1 && ui[j].miny <= ui[i].maxy + 1)
++                    parent[root(i)] = root(j);
++
++        std::vector<s32> lo(ui.size(), 512), hi(ui.size(), -512);
++        for (u32 i = 0; i < ui.size(); i++)
++        {
++            const u32 r = root(i);
++            lo[r] = std::min(lo[r], ui[i].minx);
++            hi[r] = std::max(hi[r], ui[i].maxx);
++        }
++        for (u32 i = 0; i < ui.size(); i++)
++        {
++            const u32 r = root(i);
++            const s32 left = (lo[r] - 128) * ViewWidth / WideMelon::NativeWidth + 128;
++            const s32 right = (hi[r] - 128) * ViewWidth / WideMelon::NativeWidth + 128;
++            s32 dx = 0; // centred windows stay where they are
++            if (left <= 40 && right < 215) dx = -shift;
++            else if (right >= 215 && left > 40) dx = shift;
++            for (u32 j = 0; dx && j < ui[i].poly->NumVertices; j++)
++            {
++                Vertex* v = ui[i].poly->Vertices[j];
++                moves.push_back({v, std::clamp(v->FinalPosition[0] + dx, 0, 256) * 16});
++            }
++        }
++    }
++    else if (advantageFrame)
++    {
++        // Stretch the gauge across the wide picture. The figures keep their
++        // size and follow their place in it, both digits together.
++        for (const Quad& q : ui)
++        {
++            const bool gauge = q.texWidth == 256 && q.texHeight == 32 && q.maxy <= 33;
++            const bool digit = q.texWidth == 16 && q.texHeight == 256 && q.maxy <= 17;
++            if (!gauge && !digit) continue;
++            // centres of the two numbers, in submitted (squeezed) pixels
++            const s32 slot = (q.minx + q.maxx) / 2 < 128 ? 86 : 169;
++            const s32 extra = ViewWidth - WideMelon::NativeWidth;
++            for (u32 j = 0; j < q.poly->NumVertices; j++)
++            {
++                Vertex* v = q.poly->Vertices[j];
++                const s32 x = v->FinalPosition[0];
++                s32 to; // 1/16 pixel
++                if (!gauge)
++                    to = x * 16 + (slot - 128) * 16 * extra / WideMelon::NativeWidth;
++                else // both ends reach the edges of the picture
++                    to = x < 128 ? 0 : 256 * 16;
++                moves.push_back({v, std::clamp(to, 0, 256 * 16)});
++            }
 +        }
 +    }
 +
@@ -357,7 +430,7 @@ index 302ec8b..2937208 100644
  void GPU3D::VBlank() noexcept
  {
      if (GeometryEnabled)
-@@ -2485,6 +2646,9 @@ void GPU3D::VBlank() noexcept
+@@ -2485,6 +2719,9 @@ void GPU3D::VBlank() noexcept
          {
              if (FlushRequest)
              {
@@ -367,7 +440,7 @@ index 302ec8b..2937208 100644
                  if (NumPolygons)
                  {
                      // separate translucent polygons from opaque ones
-@@ -2509,6 +2673,7 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2746,7 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
@@ -411,7 +484,7 @@ index bc89864..ce1917c 100644
      FIFO<CmdFIFOEntry, 256> CmdFIFO {};
      FIFO<CmdFIFOEntry, 4> CmdPIPE {};
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..3aec125 100644
+index 80bf55b..a431656 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
 @@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
@@ -436,7 +509,7 @@ index 80bf55b..3aec125 100644
          && unitA.Enabled
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
-@@ -302,6 +303,51 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -302,6 +303,59 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
                          GL_UNSIGNED_BYTE, gpu.Framebuffer[backbuf][1].get());
      }
  
@@ -445,8 +518,16 @@ index 80bf55b..3aec125 100644
 +        // the wing shader needs to know where each line shows the scene
 +        const u32* pixels = gpu.Framebuffer[backbuf][1].get();
 +        u32 probes[192];
++        // a screen without a single 3D polygon is a flat picture (town map...)
++        const bool picture = gpu.GPU3D.RenderNumPolygons == 0;
++
 +        for (int y = 0; y < 192; y++)
 +        {
++            if (picture)
++            {
++                probes[y] = 257 | (257 << 16); // the shader mirrors it
++                continue;
++            }
 +            const u32* line = &pixels[y * (256*3 + 1)];
 +            // a column can stand in for the wing if the scene shows there and
 +            // no tinted 2D layer (fading portrait...) is blended over it
@@ -501,7 +582,7 @@ index d822f56..e069b3a 100644
      GLint WideSceneLoc = -1;
      GLint WideBrightnessLoc = -1;
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..b15613f 100644
+index d37f582..716b10b 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 @@ -49,6 +49,8 @@ const char* kCompositorFS_Nearest = R"(#version 320 es
@@ -523,7 +604,7 @@ index d37f582..b15613f 100644
  
  smooth in vec2 fTexcoord;
  
-@@ -80,13 +85,73 @@ void main()
+@@ -80,13 +85,98 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -543,9 +624,17 @@ index d37f582..b15613f 100644
 +            ivec4 other = ivec4(texelFetch(ScreenTex, ivec2(512 + 255 - edge, y), 0));
 +            int compmode = val3.a & 0xF;
 +            int othermode = other.a & 0xF;
++            // 257: flat picture without any 3D, reflect it into the wing
++            bool mirrored = (uRowProbe[(y - 192) >> 2][(y - 192) & 3] & 0xFFFFu) == 257u;
++            if (mirrored)
++            {
++                edge = fTexcoord.x < 0.0 ? int(-fTexcoord.x) : int(511.0 - fTexcoord.x);
++                val3 = ivec4(texelFetch(ScreenTex, ivec2(512 + edge, y), 0));
++                compmode = val3.a & 0xF;
++            }
 +            // a see-through layer over the 3D (menu dimming) covers both wings
 +            ivec4 otherpix = ivec4(texelFetch(ScreenTex, ivec2(255 - edge, y), 0));
-+            if (othermode == 1 && compmode != 1 && otherpix.rgb == ivec3(0))
++            if (!mirrored && othermode == 1 && compmode != 1 && otherpix.rgb == ivec3(0))
 +            {
 +                edge = 255 - edge;
 +                val3 = other;
@@ -555,7 +644,7 @@ index d37f582..b15613f 100644
 +            // the line, take the fade settings from there instead of smearing it
 +            bool tinted = compmode == 1 &&
 +                texelFetch(ScreenTex, ivec2(edge, y), 0).rgb != uvec3(0u);
-+            if (compmode > 4 || tinted)
++            if (!mirrored && (compmode > 4 || tinted))
 +            {
 +                // found on the CPU, once per line (256: none on this line)
 +                highp uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
@@ -574,7 +663,24 @@ index d37f582..b15613f 100644
 +            ivec4 pix = Fetch3D(xpos, mod(fTexcoord.y, 192.0));
 +            wing = pix;
 +
-+            if ((mode.b & 0x3) == 1)
++            if ((mode.b & 0x3) == 1 && mirrored)
++            {
++                // soft, darkened reflection: no streaks and no backwards text
++                ivec4 sum = ivec4(0);
++                for (int j = -2; j <= 2; j++)
++                {
++                    int sy = clamp(y + j * 3, 192, 383);
++                    for (int i = -2; i <= 2; i++)
++                    {
++                        int sx = clamp(edge + i * 3, 0, 255);
++                        int m = int(texelFetch(ScreenTex, ivec2(512 + sx, sy), 0).a) & 0xF;
++                        // under the empty 3D layer the picture is the second pixel
++                        sum += ivec4(texelFetch(ScreenTex, ivec2(m <= 4 ? 256 + sx : sx, sy), 0));
++                    }
++                }
++                wing = (sum / 25) * 9 / 16;
++            }
++            else if ((mode.b & 0x3) == 1)
 +            {
 +                if (compmode == 4)
 +                {
