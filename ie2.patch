@@ -310,7 +310,7 @@ index bc89864..d166a19 100644
      FIFO<CmdFIFOEntry, 256> CmdFIFO {};
      FIFO<CmdFIFOEntry, 4> CmdPIPE {};
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..2bddc0f 100644
+index 80bf55b..b993c5e 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
 @@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
@@ -335,7 +335,7 @@ index 80bf55b..2bddc0f 100644
          && unitA.Enabled
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
-@@ -302,6 +303,24 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -302,6 +303,31 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
                          GL_UNSIGNED_BYTE, gpu.Framebuffer[backbuf][1].get());
      }
  
@@ -346,12 +346,19 @@ index 80bf55b..2bddc0f 100644
 +        u32 probes[192];
 +        for (int y = 0; y < 192; y++)
 +        {
-+            const u32* mode = &pixels[y * (256*3 + 1) + 512];
++            const u32* line = &pixels[y * (256*3 + 1)];
++            // a column can stand in for the wing if the scene shows there and
++            // no tinted 2D layer (fading portrait...) is blended over it
++            auto clean = [line](int x)
++            {
++                u32 compmode = (line[512 + x] >> 24) & 0xF;
++                return compmode <= 4 && !(compmode == 1 && (line[x] & 0x3F3F3F));
++            };
 +            u32 left = 256, right = 256;
-+            for (int i = 0; i < 32 && left == 256; i++)
-+                if (((mode[i*8 + 4] >> 24) & 0xF) <= 4) left = i*8 + 4;
-+            for (int i = 0; i < 32 && right == 256; i++)
-+                if (((mode[251 - i*8] >> 24) & 0xF) <= 4) right = 251 - i*8;
++            for (int x = 0; x < 256 && left == 256; x++)
++                if (clean(x)) left = x;
++            for (int x = 255; x >= 0 && right == 256; x--)
++                if (clean(x)) right = x;
 +            probes[y] = left | (right << 16);
 +        }
 +        glUniform4uiv(WideRowProbeLoc, 48, probes);
@@ -373,7 +380,7 @@ index d822f56..e069b3a 100644
      GLint WideSceneLoc = -1;
      GLint WideBrightnessLoc = -1;
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..2c376c5 100644
+index d37f582..9787f12 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 @@ -58,6 +58,9 @@ uniform ivec2 uWideBrightness;
@@ -386,7 +393,7 @@ index d37f582..2c376c5 100644
  
  smooth in vec2 fTexcoord;
  
-@@ -80,13 +83,70 @@ void main()
+@@ -80,13 +83,73 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -407,7 +414,8 @@ index d37f582..2c376c5 100644
 +            int compmode = val3.a & 0xF;
 +            int othermode = other.a & 0xF;
 +            // a see-through layer over the 3D (menu dimming) covers both wings
-+            if (othermode == 1 && compmode != 1)
++            ivec4 otherpix = ivec4(texelFetch(ScreenTex, ivec2(255 - edge, y), 0));
++            if (othermode == 1 && compmode != 1 && otherpix.rgb == ivec3(0))
 +            {
 +                edge = 255 - edge;
 +                val3 = other;
@@ -415,7 +423,9 @@ index d37f582..2c376c5 100644
 +            }
 +            // a portrait or banner on the edge: if the scene shows elsewhere on
 +            // the line, take the fade settings from there instead of smearing it
-+            if (compmode > 4)
++            bool tinted = compmode == 1 &&
++                texelFetch(ScreenTex, ivec2(edge, y), 0).rgb != uvec3(0u);
++            if (compmode > 4 || tinted)
 +            {
 +                // found on the CPU, once per line (256: none on this line)
 +                uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
