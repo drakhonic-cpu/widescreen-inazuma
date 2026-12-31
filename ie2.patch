@@ -170,7 +170,7 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..d238c05 100644
+index 302ec8b..7222ec5 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
 @@ -19,6 +19,7 @@
@@ -271,7 +271,7 @@ index 302ec8b..d238c05 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2477,6 +2559,158 @@ bool YSort(Polygon* a, Polygon* b)
+@@ -2477,6 +2559,161 @@ bool YSort(Polygon* a, Polygon* b)
      return a->SortKey < b->SortKey;
  }
  
@@ -389,38 +389,41 @@ index 302ec8b..d238c05 100644
 +            }
 +        }
 +    }
-+    else if (advantageFrame)
-+    {
-+        // Stretch the gauge across the wide picture. The figures keep their
-+        // size and follow their place in it, both digits together.
-+        for (const Quad& q : ui)
-+        {
-+            const bool gauge = q.texWidth == 256 && q.texHeight == 32 && q.maxy <= 33;
-+            const bool digit = q.texWidth == 16 && q.texHeight == 256 && q.maxy <= 17;
-+            if (!gauge && !digit) continue;
-+            // centres of the two numbers, in submitted (squeezed) pixels
-+            const s32 slot = (q.minx + q.maxx) / 2 < 128 ? 86 : 169;
-+            const s32 extra = ViewWidth - WideMelon::NativeWidth;
-+            for (u32 j = 0; j < q.poly->NumVertices; j++)
-+            {
-+                Vertex* v = q.poly->Vertices[j];
-+                const s32 x = v->FinalPosition[0];
-+                s32 to; // 1/16 pixel
-+                if (!gauge)
-+                    to = x * 16 + (slot - 128) * 16 * extra / WideMelon::NativeWidth;
-+                else // both ends reach the edges of the picture
-+                    to = x < 128 ? 0 : 256 * 16;
-+                moves.push_back({v, std::clamp(to, 0, 256 * 16)});
-+            }
-+        }
-+    }
-+
 +    // vertices are shared along polygon strips: targets are absolute, so
 +    // writing one twice is harmless
 +    for (const auto& [v, x] : moves)
 +    {
 +        v->FinalPosition[0] = x >> 4;
 +        v->HiresPosition[0] = x;
++    }
++
++    // The 256x32 frame around the advantage gauge stays as drawn (it carries the
++    // labels and the element icons). Its plain bars are continued to both edges
++    // of the wide picture, repeating the outermost column of the texture.
++    for (const Quad& q : ui)
++    {
++        if (menu || !advantageFrame) break;
++        if (q.texWidth != 256 || q.texHeight != 32 || q.maxy > 33) continue;
++        const Polygon source = *q.poly;
++        for (int side = 0; side < 2; side++)
++        {
++            if (NumPolygons >= 2048 || NumVertices + source.NumVertices > 6144) break;
++            Polygon& poly = CurPolygonRAM[NumPolygons++];
++            poly = source;
++            if (!poly.Translucent) NumOpaquePolygons++;
++            for (u32 j = 0; j < source.NumVertices; j++)
++            {
++                Vertex& v = CurVertexRAM[NumVertices++];
++                v = *source.Vertices[j];
++                const bool leftCorner = v.FinalPosition[0] < 128;
++                const s32 x = side == 0 ? (leftCorner ? 0 : q.minx) : (leftCorner ? q.maxx : 256);
++                v.FinalPosition[0] = x;
++                v.HiresPosition[0] = x * 16;
++                v.TexCoords[0] = side == 0 ? 8 : 255 * 16 + 8;
++                poly.Vertices[j] = &v;
++            }
++        }
++        break;
 +    }
 +
 +    WideMenuOpen.store(menu, std::memory_order_relaxed);
@@ -430,7 +433,7 @@ index 302ec8b..d238c05 100644
  void GPU3D::VBlank() noexcept
  {
      if (GeometryEnabled)
-@@ -2485,6 +2719,9 @@ void GPU3D::VBlank() noexcept
+@@ -2485,6 +2722,9 @@ void GPU3D::VBlank() noexcept
          {
              if (FlushRequest)
              {
@@ -440,7 +443,7 @@ index 302ec8b..d238c05 100644
                  if (NumPolygons)
                  {
                      // separate translucent polygons from opaque ones
-@@ -2509,6 +2746,7 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2749,7 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
@@ -483,8 +486,211 @@ index bc89864..ce1917c 100644
  public:
      FIFO<CmdFIFOEntry, 256> CmdFIFO {};
      FIFO<CmdFIFOEntry, 4> CmdPIPE {};
+diff --git a/melonDS-android-lib/src/GPU3D_OpenGL.cpp b/melonDS-android-lib/src/GPU3D_OpenGL.cpp
+index 9038c15..f0a1d15 100644
+--- a/melonDS-android-lib/src/GPU3D_OpenGL.cpp
++++ b/melonDS-android-lib/src/GPU3D_OpenGL.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "GPU3D_OpenGL.h"
++#include "GPU3D_OpenGL_Strips.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -627,6 +628,10 @@ void GLRenderer::BuildPolygons(GLRenderer::RendererPolygon* polygons, int npolys
+     u32* vptr = &VertexBuffer[0];
+     u32 vidx = 0;
+ 
++    // room left in VertexBuffer once every polygon has its own vertices
++    u32 stripBudget = 10240 - 6144;
++    std::vector<StripPoint> strips;
++
+     u32 iidx = 0;
+     u32 eidx = EdgeIndicesOffset;
+ 
+@@ -726,7 +731,90 @@ void GLRenderer::BuildPolygons(GLRenderer::RendererPolygon* polygons, int npolys
+         {
+             rp->PrimType = GL_TRIANGLES;
+ 
+-            if (!BetterPolygons)
++            // large textured surfaces (ground...) are cut the way the DS draws them
++            bool stripped = false;
++            if (!BetterPolygons && ((poly->TexParam >> 26) & 0x7) != 0 && poly->NumVertices <= 10)
++            {
++                StripPoint corner[10];
++                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
++                for (u32 j = 0; j < poly->NumVertices; j++)
++                {
++                    const Vertex* vtx = poly->Vertices[j];
++                    StripPoint& c = corner[j];
++                    c.x = (float)(applyCoverageFix ? coverageX[j] : ResolveOpenGlVertexX(*vtx, ScaleFactor, ViewWidth));
++                    c.y = (float)(applyCoverageFix ? coverageY[j] : ResolveOpenGlVertexY(*vtx, ScaleFactor));
++                    c.w = (float)std::max<u32>(poly->FinalW[j], 1);
++                    c.z = (float)poly->FinalZ[j];
++                    for (int k = 0; k < 3; k++) c.a[k] = (float)(vtx->FinalColor[k] >> 1);
++                    c.a[3] = (float)vtx->TexCoords[0];
++                    c.a[4] = (float)vtx->TexCoords[1];
++                    minX = std::min(minX, c.x); maxX = std::max(maxX, c.x);
++                    minY = std::min(minY, c.y); maxY = std::max(maxY, c.y);
++                }
++
++                // flat quads (interface) are already exact
++                bool flat = true;
++                for (u32 j = 1; j < poly->NumVertices; j++)
++                    flat &= poly->FinalW[j] == poly->FinalW[0];
++
++                if (!flat && maxX - minX >= 48.0f * ScaleFactor && maxY - minY >= 12.0f * ScaleFactor)
++                {
++                    BuildPolygonStrips(corner, poly->NumVertices, 2 * ScaleFactor, poly->WBuffer, strips);
++                    const u32 needed = (u32)strips.size();
++                    if (needed >= 4 && needed <= stripBudget
++                        && iidx + needed * 3 < EdgeIndicesOffset)
++                    {
++                        stripBudget -= needed;
++                        stripped = true;
++
++                        // the corners stay first: edge marking outlines them
++                        for (u32 j = 0; j < poly->NumVertices; j++)
++                        {
++                            Vertex* vtx = poly->Vertices[j];
++                            vptr = applyCoverageFix
++                                ? SetupVertex(poly, j, vtx, vtxattr, coverageX[j], coverageY[j], vptr)
++                                : SetupVertex(poly, j, vtx, vtxattr, vptr);
++                            vidx++;
++                        }
++
++                        for (u32 k = 0; k < needed; k++)
++                        {
++                            const StripPoint& c = strips[k];
++                            u32 z = (u32)c.z;
++                            u32 zshift = 0;
++                            while (z > 0xFFFF) { z >>= 1; zshift++; }
++
++                            *vptr++ = (u32)c.x | ((u32)c.y << 16);
++                            *vptr++ = z | ((u32)(c.w + 0.5f) << 16);
++                            *vptr++ = (u32)(c.a[0] + 0.5f) | ((u32)(c.a[1] + 0.5f) << 8)
++                                | ((u32)(c.a[2] + 0.5f) << 16) | (alpha << 24);
++                            *vptr++ = (u16)(s32)std::lround(c.a[3]) | ((u32)(u16)(s32)std::lround(c.a[4]) << 16);
++                            *vptr++ = vtxattr | (zshift << 16);
++                            *vptr++ = poly->TexParam & 0xFFFF;
++                            *vptr++ = (poly->TexParam >> 16) | (poly->TexPalette << 16);
++
++                            // two triangles between this pair and the previous one
++                            if (k >= 2 && (k & 1))
++                            {
++                                IndexBuffer[iidx++] = vidx - 3;
++                                IndexBuffer[iidx++] = vidx - 2;
++                                IndexBuffer[iidx++] = vidx;
++                                IndexBuffer[iidx++] = vidx - 3;
++                                IndexBuffer[iidx++] = vidx;
++                                IndexBuffer[iidx++] = vidx - 1;
++                                rp->NumIndices += 6;
++                            }
++                            vidx++;
++                        }
++                    }
++                }
++            }
++
++            if (stripped)
++            {
++                // done above
++            }
++            else if (!BetterPolygons)
+             {
+                 // regular triangle-splitting
+ 
+diff --git a/melonDS-android-lib/src/GPU3D_OpenGL_Strips.h b/melonDS-android-lib/src/GPU3D_OpenGL_Strips.h
+new file mode 100644
+index 0000000..d5c22ff
+--- /dev/null
++++ b/melonDS-android-lib/src/GPU3D_OpenGL_Strips.h
+@@ -0,0 +1,82 @@
++#ifndef GPU3D_OPENGL_STRIPS_H
++#define GPU3D_OPENGL_STRIPS_H
++
++// The DS draws a polygon line by line: it interpolates down both sides, then
++// across. Splitting a large quad into a few triangles doesn't give the same
++// picture (the texture bends along the diagonals, and the bend moves whenever
++// screen clipping changes the corners). Cutting it into thin horizontal strips
++// that follow the sides does.
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace melonDS
++{
++
++struct StripPoint
++{
++    // x/y in output pixels; a: colour (3) and texture coordinates (2)
++    float x, y, w, z, a[5];
++};
++
++// Fills 'out' with (left, right) pairs from top to bottom.
++inline void BuildPolygonStrips(const StripPoint* p, int count, int step, bool wbuffer,
++                               std::vector<StripPoint>& out)
++{
++    out.clear();
++    std::vector<int> corners;
++    for (int i = 0; i < count; i++) corners.push_back((int)p[i].y);
++    std::sort(corners.begin(), corners.end());
++    corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
++
++    std::vector<int> levels;
++    for (size_t i = 0; i + 1 < corners.size(); i++)
++    {
++        const int height = corners[i+1] - corners[i];
++        const int parts = (height + step - 1) / step;
++        for (int k = 0; k < parts; k++)
++            levels.push_back(corners[i] + height * k / parts);
++    }
++    if (!corners.empty()) levels.push_back(corners.back());
++
++    for (int y : levels)
++    {
++        StripPoint left {}, right {};
++        bool found = false;
++        auto consider = [&](const StripPoint& c)
++        {
++            if (!found) { left = right = c; found = true; }
++            else if (c.x < left.x) left = c;
++            else if (c.x > right.x) right = c;
++        };
++
++        for (int i = 0; i < count; i++)
++        {
++            const StripPoint& u = p[i];
++            const StripPoint& v = p[(i + 1) % count];
++            if ((int)u.y == y) consider(u);
++            if ((y - (int)u.y) * (y - (int)v.y) >= 0) continue; // not strictly between
++
++            const float f = (y - u.y) / (v.y - u.y);
++            const float iu = (1.0f - f) / u.w, iv = f / v.w;
++            StripPoint c;
++            c.x = u.x + (v.x - u.x) * f;
++            c.y = (float)y;
++            c.w = 1.0f / (iu + iv);
++            c.z = wbuffer ? (u.z * iu + v.z * iv) * c.w : u.z + (v.z - u.z) * f;
++            for (int k = 0; k < 5; k++) c.a[k] = (u.a[k] * iu + v.a[k] * iv) * c.w;
++            consider(c);
++        }
++        if (!found) continue;
++
++        // round outwards, so that neighbouring polygons never leave a gap
++        left.x = std::floor(left.x);
++        right.x = std::ceil(right.x);
++        out.push_back(left);
++        out.push_back(right);
++    }
++}
++
++}
++#endif
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..a431656 100644
+index 80bf55b..dd4a25b 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
 @@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
@@ -525,7 +731,7 @@ index 80bf55b..a431656 100644
 +        {
 +            if (picture)
 +            {
-+                probes[y] = 257 | (257 << 16); // the shader mirrors it
++                probes[y] = 257 | (257 << 16); // the shader leaves black bars
 +                continue;
 +            }
 +            const u32* line = &pixels[y * (256*3 + 1)];
@@ -582,7 +788,7 @@ index d822f56..e069b3a 100644
      GLint WideSceneLoc = -1;
      GLint WideBrightnessLoc = -1;
 diff --git a/melonDS-android-lib/src/GPU_OpenGL_shaders.h b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
-index d37f582..716b10b 100644
+index d37f582..69d8fe5 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 +++ b/melonDS-android-lib/src/GPU_OpenGL_shaders.h
 @@ -49,6 +49,8 @@ const char* kCompositorFS_Nearest = R"(#version 320 es
@@ -604,7 +810,7 @@ index d37f582..716b10b 100644
  
  smooth in vec2 fTexcoord;
  
-@@ -80,13 +85,98 @@ void main()
+@@ -80,13 +85,80 @@ void main()
          // Wings only exist for the 3D layer of the top screen. The 2D layers
          // stay native, so the HUD keeps its original place in the middle.
          ivec4 wing = ivec4(0);
@@ -624,17 +830,16 @@ index d37f582..716b10b 100644
 +            ivec4 other = ivec4(texelFetch(ScreenTex, ivec2(512 + 255 - edge, y), 0));
 +            int compmode = val3.a & 0xF;
 +            int othermode = other.a & 0xF;
-+            // 257: flat picture without any 3D, reflect it into the wing
++            // 257: flat picture without any 3D (4:3 art), keep it in 4:3
 +            bool mirrored = (uRowProbe[(y - 192) >> 2][(y - 192) & 3] & 0xFFFFu) == 257u;
 +            if (mirrored)
 +            {
-+                edge = fTexcoord.x < 0.0 ? int(-fTexcoord.x) : int(511.0 - fTexcoord.x);
-+                val3 = ivec4(texelFetch(ScreenTex, ivec2(512 + edge, y), 0));
-+                compmode = val3.a & 0xF;
++                oColor = vec4(0.0, 0.0, 0.0, 1.0);
++                return;
 +            }
 +            // a see-through layer over the 3D (menu dimming) covers both wings
 +            ivec4 otherpix = ivec4(texelFetch(ScreenTex, ivec2(255 - edge, y), 0));
-+            if (!mirrored && othermode == 1 && compmode != 1 && otherpix.rgb == ivec3(0))
++            if (othermode == 1 && compmode != 1 && otherpix.rgb == ivec3(0))
 +            {
 +                edge = 255 - edge;
 +                val3 = other;
@@ -644,7 +849,7 @@ index d37f582..716b10b 100644
 +            // the line, take the fade settings from there instead of smearing it
 +            bool tinted = compmode == 1 &&
 +                texelFetch(ScreenTex, ivec2(edge, y), 0).rgb != uvec3(0u);
-+            if (!mirrored && (compmode > 4 || tinted))
++            if ((compmode > 4 || tinted))
 +            {
 +                // found on the CPU, once per line (256: none on this line)
 +                highp uint info = uRowProbe[(y - 192) >> 2][(y - 192) & 3];
@@ -663,24 +868,7 @@ index d37f582..716b10b 100644
 +            ivec4 pix = Fetch3D(xpos, mod(fTexcoord.y, 192.0));
 +            wing = pix;
 +
-+            if ((mode.b & 0x3) == 1 && mirrored)
-+            {
-+                // soft, darkened reflection: no streaks and no backwards text
-+                ivec4 sum = ivec4(0);
-+                for (int j = -2; j <= 2; j++)
-+                {
-+                    int sy = clamp(y + j * 3, 192, 383);
-+                    for (int i = -2; i <= 2; i++)
-+                    {
-+                        int sx = clamp(edge + i * 3, 0, 255);
-+                        int m = int(texelFetch(ScreenTex, ivec2(512 + sx, sy), 0).a) & 0xF;
-+                        // under the empty 3D layer the picture is the second pixel
-+                        sum += ivec4(texelFetch(ScreenTex, ivec2(m <= 4 ? 256 + sx : sx, sy), 0));
-+                    }
-+                }
-+                wing = (sum / 25) * 9 / 16;
-+            }
-+            else if ((mode.b & 0x3) == 1)
++            if ((mode.b & 0x3) == 1)
 +            {
 +                if (compmode == 4)
 +                {
