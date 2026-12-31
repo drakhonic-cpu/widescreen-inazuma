@@ -170,7 +170,7 @@ index f041d85..6a4e8da 100644
          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
  
 diff --git a/melonDS-android-lib/src/GPU3D.cpp b/melonDS-android-lib/src/GPU3D.cpp
-index 302ec8b..7222ec5 100644
+index 302ec8b..5b1eacb 100644
 --- a/melonDS-android-lib/src/GPU3D.cpp
 +++ b/melonDS-android-lib/src/GPU3D.cpp
 @@ -19,6 +19,7 @@
@@ -271,7 +271,7 @@ index 302ec8b..7222ec5 100644
      Vertex clippedvertices[10];
      Vertex* reusedvertices[2];
      int clipstart = 0;
-@@ -2477,6 +2559,161 @@ bool YSort(Polygon* a, Polygon* b)
+@@ -2477,6 +2559,178 @@ bool YSort(Polygon* a, Polygon* b)
      return a->SortKey < b->SortKey;
  }
  
@@ -416,9 +416,26 @@ index 302ec8b..7222ec5 100644
 +                Vertex& v = CurVertexRAM[NumVertices++];
 +                v = *source.Vertices[j];
 +                const bool leftCorner = v.FinalPosition[0] < 128;
-+                const s32 x = side == 0 ? (leftCorner ? 0 : q.minx) : (leftCorner ? q.maxx : 256);
-+                v.FinalPosition[0] = x;
-+                v.HiresPosition[0] = x * 16;
++                if (side == 0 ? leftCorner : !leftCorner)
++                {
++                    v.FinalPosition[0] = side == 0 ? 0 : 256;
++                    v.HiresPosition[0] = v.FinalPosition[0] * 16;
++                }
++                else
++                {
++                    // the shared side: take the frame's own corner, to the
++                    // sub-pixel, or a hairline shows between the two
++                    for (u32 k = 0; k < source.NumVertices; k++)
++                    {
++                        const Vertex* c = source.Vertices[k];
++                        if ((c->FinalPosition[0] < 128) == (side == 0)
++                            && std::abs(c->FinalPosition[1] - v.FinalPosition[1]) <= 1)
++                        {
++                            v.FinalPosition[0] = c->FinalPosition[0];
++                            v.HiresPosition[0] = c->HiresPosition[0];
++                        }
++                    }
++                }
 +                v.TexCoords[0] = side == 0 ? 8 : 255 * 16 + 8;
 +                poly.Vertices[j] = &v;
 +            }
@@ -433,7 +450,7 @@ index 302ec8b..7222ec5 100644
  void GPU3D::VBlank() noexcept
  {
      if (GeometryEnabled)
-@@ -2485,6 +2722,9 @@ void GPU3D::VBlank() noexcept
+@@ -2485,6 +2739,9 @@ void GPU3D::VBlank() noexcept
          {
              if (FlushRequest)
              {
@@ -443,7 +460,7 @@ index 302ec8b..7222ec5 100644
                  if (NumPolygons)
                  {
                      // separate translucent polygons from opaque ones
-@@ -2509,6 +2749,7 @@ void GPU3D::VBlank() noexcept
+@@ -2509,6 +2766,7 @@ void GPU3D::VBlank() noexcept
                  RenderNumPolygons = NumPolygons;
                  RenderFrameIdentical = false;
  
@@ -690,7 +707,7 @@ index 0000000..d5c22ff
 +}
 +#endif
 diff --git a/melonDS-android-lib/src/GPU_OpenGL.cpp b/melonDS-android-lib/src/GPU_OpenGL.cpp
-index 80bf55b..dd4a25b 100644
+index 80bf55b..d8d46cf 100644
 --- a/melonDS-android-lib/src/GPU_OpenGL.cpp
 +++ b/melonDS-android-lib/src/GPU_OpenGL.cpp
 @@ -53,6 +53,7 @@ GLCompositor::GLCompositor(GLuint compShader) noexcept : CompShader(compShader)
@@ -701,7 +718,23 @@ index 80bf55b..dd4a25b 100644
      WideOffsetLoc = glGetUniformLocation(CompShader, "uWideOffset");
      WideSceneLoc = glGetUniformLocation(CompShader, "uWideScene");
      WideBrightnessLoc = glGetUniformLocation(CompShader, "uWideBrightness");
-@@ -275,11 +276,11 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -146,6 +147,7 @@ GLCompositor::GLCompositor(GLCompositor&& other) noexcept :
+     ScreenW(other.ScreenW),
+     CompScaleLoc(other.CompScaleLoc),
+     WideRatioLoc(other.WideRatioLoc),
++    WideRowProbeLoc(other.WideRowProbeLoc),
+     WideOffsetLoc(other.WideOffsetLoc),
+     WideSceneLoc(other.WideSceneLoc),
+     WideBrightnessLoc(other.WideBrightnessLoc),
+@@ -175,6 +177,7 @@ GLCompositor& GLCompositor::operator=(GLCompositor&& other) noexcept
+         ScreenW = other.ScreenW;
+         CompScaleLoc = other.CompScaleLoc;
+         WideRatioLoc = other.WideRatioLoc;
++        WideRowProbeLoc = other.WideRowProbeLoc;
+         WideOffsetLoc = other.WideOffsetLoc;
+         WideSceneLoc = other.WideSceneLoc;
+         WideBrightnessLoc = other.WideBrightnessLoc;
+@@ -275,11 +278,11 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
      glUniform1ui(CompScaleLoc, Scale);
  
      // Same rule as desktop WideMelon: only widen frames where engine A shows
@@ -715,7 +748,7 @@ index 80bf55b..dd4a25b 100644
          && unitA.Enabled
          && (unitA.DispCnt & 0x10108) == 0x10108
          && !(unitA.DispCnt & 0x80);
-@@ -302,6 +303,59 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
+@@ -302,6 +305,59 @@ void GLCompositor::RenderFrame(const GPU& gpu, Renderer3D& renderer) noexcept
                          GL_UNSIGNED_BYTE, gpu.Framebuffer[backbuf][1].get());
      }
  
